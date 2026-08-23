@@ -1,0 +1,513 @@
+{
+  "name": "Portfolio Demo - RAG Knowledge Base (n8n + Qdrant Vector DB)",
+  "nodes": [
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        -1200,
+        200
+      ],
+      "id": "rag-manualtrigger-001",
+      "name": "Manual Trigger - Ingest Documents"
+    },
+    {
+      "parameters": {
+        "operation": "read",
+        "fileSelector": "/data/knowledge_base/*.txt",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1,
+      "position": [
+        -950,
+        200
+      ],
+      "id": "rag-readfiles-001",
+      "name": "Read Knowledge Base Files",
+      "notes": "Reads all .txt/.md source documents from a local folder. Swap this node for Google Drive/Notion/S3 trigger if the knowledge base lives elsewhere."
+    },
+    {
+      "parameters": {
+        "dataType": "binary",
+        "loader": "textLoader",
+        "textSplittingMode": "custom",
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.documentDefaultDataLoader",
+      "typeVersion": 1,
+      "position": [
+        -700,
+        200
+      ],
+      "id": "rag-docloader-001",
+      "name": "Document Loader"
+    },
+    {
+      "parameters": {
+        "chunkSize": 1000,
+        "chunkOverlap": 150,
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.textSplitterRecursiveCharacterTextSplitter",
+      "typeVersion": 1,
+      "position": [
+        -700,
+        350
+      ],
+      "id": "rag-textsplitter-001",
+      "name": "Split Text Into Chunks",
+      "notes": "Chunk size and overlap tuned for FAQ/policy-style documents - small enough for precise retrieval, with overlap so context isn't cut mid-sentence."
+    },
+    {
+      "parameters": {
+        "model": "text-embedding-3-small",
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.embeddingsOpenAi",
+      "typeVersion": 1,
+      "position": [
+        -450,
+        200
+      ],
+      "id": "rag-embeddings-ingest-001",
+      "name": "OpenAI Embeddings (Ingest)"
+    },
+    {
+      "parameters": {
+        "mode": "insert",
+        "qdrantCollection": {
+          "value": "business_knowledge_base",
+          "mode": "list"
+        },
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.vectorStoreQdrant",
+      "typeVersion": 1,
+      "position": [
+        -200,
+        200
+      ],
+      "id": "rag-vectorstore-insert-001",
+      "name": "Qdrant - Insert Embeddings",
+      "notes": "Stores each chunk's embedding vector + original text in the Qdrant collection. This is the 'knowledge base' the agent retrieves from at query time."
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "rag-query",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -1200,
+        600
+      ],
+      "id": "rag-webhook-query-001",
+      "name": "Query Webhook (from voice/chat agent)",
+      "webhookId": "rag-query-demo"
+    },
+    {
+      "parameters": {
+        "model": "text-embedding-3-small",
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.embeddingsOpenAi",
+      "typeVersion": 1,
+      "position": [
+        -950,
+        600
+      ],
+      "id": "rag-embeddings-query-001",
+      "name": "OpenAI Embeddings (Query)"
+    },
+    {
+      "parameters": {
+        "mode": "retrieve",
+        "qdrantCollection": {
+          "value": "business_knowledge_base",
+          "mode": "list"
+        },
+        "topK": 4,
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.vectorStoreQdrant",
+      "typeVersion": 1,
+      "position": [
+        -700,
+        600
+      ],
+      "id": "rag-vectorstore-retrieve-001",
+      "name": "Qdrant - Retrieve Relevant Chunks",
+      "notes": "Converts the incoming question to a vector, then finds the top 4 most semantically similar chunks from the knowledge base - this is the 'R' in RAG."
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const chunks = $input.all().map(i => i.json.pageContent || i.json.text || '').filter(Boolean);\nconst context = chunks.map((c, idx) => `[Source ${idx + 1}]\\n${c}`).join('\\n\\n');\nconst question = $('Query Webhook (from voice/chat agent)').item.json.body.question;\n\nreturn [{\n  json: {\n    question,\n    context,\n    chunks_used: chunks.length\n  }\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -450,
+        600
+      ],
+      "id": "rag-buildcontext-001",
+      "name": "Build Context From Retrieved Chunks"
+    },
+    {
+      "parameters": {
+        "url": "https://api.openai.com/v1/chat/completions",
+        "method": "POST",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"model\": \"gpt-4o-mini\",\n  \"messages\": [\n    {\n      \"role\": \"system\",\n      \"content\": \"Answer the user's question using ONLY the provided context below. If the answer isn't in the context, say you don't have that information and suggest they contact the business directly. Keep answers short and conversational, suitable for reading aloud on a phone call.\\n\\nCONTEXT:\\n{{ $json.context }}\"\n    },\n    {\n      \"role\": \"user\",\n      \"content\": \"={{ $json.question }}\"\n    }\n  ],\n  \"temperature\": 0.2\n}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -200,
+        600
+      ],
+      "id": "rag-generateanswer-001",
+      "name": "Generate Answer (LLM + Retrieved Context)",
+      "notes": "This is the 'G' in RAG - the model is instructed to answer strictly from retrieved context, not general training knowledge, which keeps answers accurate and business-specific."
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const raw = $input.first().json.choices[0].message.content;\nreturn [{ json: { answer: raw } }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        50,
+        600
+      ],
+      "id": "rag-parseanswer-001",
+      "name": "Parse LLM Response"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { answer: $json.answer, chunks_used: $('Build Context From Retrieved Chunks').item.json.chunks_used } }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        300,
+        600
+      ],
+      "id": "rag-respond-001",
+      "name": "Respond With Answer"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.body.question }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        -1200,
+        750
+      ],
+      "id": "rag-validate-001",
+      "name": "Validate Question Present"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { error: 'No question was provided in the request.' } }}",
+        "options": {
+          "responseCode": 400
+        }
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        -1200,
+        900
+      ],
+      "id": "rag-respond-noquestion-001",
+      "name": "Respond - No Question Provided"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Fires if the Qdrant retrieval call fails (service down, collection missing, network issue).\n// Rather than crashing the workflow, the agent gets a graceful fallback answer to speak.\nreturn [{\n  json: {\n    answer: \"I'm having trouble accessing our knowledge base right now. Let me connect you with someone who can help, or you're welcome to try again in a moment.\",\n    chunks_used: 0,\n    retrieval_failed: true\n  }\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -700,
+        850
+      ],
+      "id": "rag-retrievalfallback-001",
+      "name": "Retrieval Failed - Fallback Answer"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { answer: $json.answer, chunks_used: $json.chunks_used, retrieval_failed: true } }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        -450,
+        850
+      ],
+      "id": "rag-respond-retrievalerror-001",
+      "name": "Respond - Retrieval Error Fallback"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Fires if the LLM answer-generation call fails (rate limit, timeout, auth error).\n// We still respond to the caller instead of leaving the request hanging.\nreturn [{\n  json: {\n    answer: \"I found some relevant information, but I'm having trouble putting together an answer right now. Could you try asking again in a moment?\"\n  }\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -200,
+        850
+      ],
+      "id": "rag-generationfallback-001",
+      "name": "Generation Failed - Fallback Answer"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { answer: $json.answer, generation_failed: true } }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        50,
+        850
+      ],
+      "id": "rag-respond-generationerror-001",
+      "name": "Respond - Generation Error Fallback"
+    }
+  ],
+  "connections": {
+    "Manual Trigger - Ingest Documents": {
+      "main": [
+        [
+          {
+            "node": "Read Knowledge Base Files",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Knowledge Base Files": {
+      "main": [
+        [
+          {
+            "node": "Document Loader",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Document Loader": {
+      "main": [
+        [
+          {
+            "node": "OpenAI Embeddings (Ingest)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split Text Into Chunks": {
+      "ai_textSplitter": [
+        [
+          {
+            "node": "Document Loader",
+            "type": "ai_textSplitter",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenAI Embeddings (Ingest)": {
+      "main": [
+        [
+          {
+            "node": "Qdrant - Insert Embeddings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Query Webhook (from voice/chat agent)": {
+      "main": [
+        [
+          {
+            "node": "Validate Question Present",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenAI Embeddings (Query)": {
+      "main": [
+        [
+          {
+            "node": "Qdrant - Retrieve Relevant Chunks",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Qdrant - Retrieve Relevant Chunks": {
+      "main": [
+        [
+          {
+            "node": "Build Context From Retrieved Chunks",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ],
+      "error": [
+        [
+          {
+            "node": "Retrieval Failed - Fallback Answer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Context From Retrieved Chunks": {
+      "main": [
+        [
+          {
+            "node": "Generate Answer (LLM + Retrieved Context)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generate Answer (LLM + Retrieved Context)": {
+      "main": [
+        [
+          {
+            "node": "Parse LLM Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ],
+      "error": [
+        [
+          {
+            "node": "Generation Failed - Fallback Answer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse LLM Response": {
+      "main": [
+        [
+          {
+            "node": "Respond With Answer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Question Present": {
+      "main": [
+        [
+          {
+            "node": "OpenAI Embeddings (Query)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond - No Question Provided",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Retrieval Failed - Fallback Answer": {
+      "main": [
+        [
+          {
+            "node": "Respond - Retrieval Error Fallback",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generation Failed - Fallback Answer": {
+      "main": [
+        [
+          {
+            "node": "Respond - Generation Error Fallback",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "meta": {
+    "description": "Portfolio project - a real RAG (Retrieval-Augmented Generation) pipeline built in n8n using a Qdrant vector database. Two flows in one workflow: (1) INGESTION - reads source documents, splits them into overlapping chunks, embeds each chunk with OpenAI embeddings, and stores the vectors in Qdrant. (2) QUERY - takes an incoming question (e.g. from a voice or chat agent), embeds it, retrieves the most semantically relevant chunks from Qdrant, builds a context block, and asks an LLM to answer strictly from that context. This demonstrates a from-scratch RAG implementation (not relying on a platform's built-in RAG feature) - suitable as a standalone GitHub showcase project. Requires: OpenAI API key (httpHeaderAuth credential), a running Qdrant instance (cloud or self-hosted) with API credentials configured in n8n, and a folder of sample knowledge base documents for the ingestion flow."
+  }
+}
